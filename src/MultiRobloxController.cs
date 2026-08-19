@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -9,6 +10,7 @@ using System.Security.Principal;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 // MultiRoblox Controller
 // One window, one button. Each press launches another Roblox client, so you
@@ -32,6 +34,7 @@ internal sealed class ControllerForm : Form
     private readonly Button _launchButton = new Button();
     private readonly Button _stopButton = new Button();
     private readonly CheckBox _topMost = new CheckBox();
+    private readonly LinkLabel _playerLink = new LinkLabel();
     private readonly Panel _header = new Panel();
     private readonly Panel _statusBar = new Panel();
     private readonly System.Windows.Forms.Timer _timer =
@@ -59,8 +62,8 @@ internal sealed class ControllerForm : Form
         {
         }
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(560, 620);
-        MinimumSize = new Size(500, 560);
+        ClientSize = new Size(560, 640);
+        MinimumSize = new Size(500, 580);
         BackColor = BackColorDark;
         ForeColor = TextColor;
         Font = new Font("Segoe UI Semibold", 9.25f);
@@ -161,18 +164,31 @@ internal sealed class ControllerForm : Form
         _topMost.CheckedChanged += new EventHandler(OnTopMostChanged);
         Controls.Add(_topMost);
 
+        _playerLink.AutoSize = false;
+        _playerLink.Size = new Size(504, 36);
+        _playerLink.Location = new Point(28, 286);
+        _playerLink.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        _playerLink.LinkColor = AccentColor2;
+        _playerLink.ActiveLinkColor = AccentColor;
+        _playerLink.VisitedLinkColor = AccentColor2;
+        _playerLink.LinkBehavior = LinkBehavior.HoverUnderline;
+        _playerLink.Font = new Font("Segoe UI", 8.75f);
+        _playerLink.BackColor = BackColorDark;
+        _playerLink.LinkClicked += new LinkLabelLinkClickedEventHandler(OnPlayerLinkClick);
+        Controls.Add(_playerLink);
+
         _instancesHeading.Text = "RUNNING INSTANCES";
         _instancesHeading.AutoSize = true;
         _instancesHeading.ForeColor = MutedColor;
         _instancesHeading.Font = new Font("Segoe UI Semibold", 8f);
-        _instancesHeading.Location = new Point(30, 298);
+        _instancesHeading.Location = new Point(30, 328);
         Controls.Add(_instancesHeading);
 
         _clientList.View = View.Details;
         _clientList.FullRowSelect = true;
         _clientList.HeaderStyle = ColumnHeaderStyle.Nonclickable;
-        _clientList.Location = new Point(28, 320);
-        _clientList.Size = new Size(504, 150);
+        _clientList.Location = new Point(28, 350);
+        _clientList.Size = new Size(504, 120);
         _clientList.Anchor = AnchorStyles.Top | AnchorStyles.Bottom
             | AnchorStyles.Left | AnchorStyles.Right;
         _clientList.BackColor = PanelColor;
@@ -304,10 +320,87 @@ internal sealed class ControllerForm : Form
 
         EnsureGuard(true);
         RefreshStatus();
+        RefreshPlayerLink();
+        string player = ResolvePlayerPath();
+        if (player != null)
+            AppendLog("Roblox player: " + player);
+        else
+        {
+            AppendLog("Roblox player not found. Click the path below to choose "
+                + "RobloxPlayerBeta.exe.");
+            PromptForPlayerPath(false);
+        }
         AppendLog("Ready. Your first window uses your saved account.");
         AppendLog("Every extra window opens at the login screen for another account.");
 
         StartUpdateCheck();
+    }
+
+    private void OnPlayerLinkClick(object sender, LinkLabelLinkClickedEventArgs e)
+    {
+        PromptForPlayerPath(true);
+    }
+
+    private void RefreshPlayerLink()
+    {
+        string saved = LoadSavedPlayerPath();
+        string resolved = ResolvePlayerPath();
+        if (!string.IsNullOrEmpty(resolved))
+        {
+            _playerLink.Text = "Roblox: " + ShortPath(resolved);
+            if (!string.IsNullOrEmpty(saved)
+                && string.Equals(saved, resolved, StringComparison.OrdinalIgnoreCase))
+                _playerLink.Text += "  (your path)";
+        }
+        else
+            _playerLink.Text = "Roblox: not found — click to choose RobloxPlayerBeta.exe";
+    }
+
+    private static string ShortPath(string path)
+    {
+        if (path.Length <= 58) return path;
+        return "..." + path.Substring(path.Length - 55);
+    }
+
+    private void PromptForPlayerPath(bool alwaysShowDialog)
+    {
+        string current = ResolvePlayerPath();
+        if (!alwaysShowDialog && current != null)
+            return;
+
+        using (OpenFileDialog dlg = new OpenFileDialog())
+        {
+            dlg.Title = "Choose RobloxPlayerBeta.exe";
+            dlg.Filter = "Roblox player (RobloxPlayerBeta.exe)|RobloxPlayerBeta.exe|All files|*.*";
+            dlg.CheckFileExists = true;
+            dlg.Multiselect = false;
+            if (!string.IsNullOrEmpty(current))
+                dlg.InitialDirectory = Path.GetDirectoryName(current);
+            else
+            {
+                string guess = Path.Combine(
+                    Environment.GetFolderPath(
+                        Environment.SpecialFolder.LocalApplicationData),
+                    "Roblox\\Versions");
+                if (Directory.Exists(guess))
+                    dlg.InitialDirectory = guess;
+            }
+
+            if (dlg.ShowDialog(this) != DialogResult.OK)
+                return;
+
+            string rejectReason;
+            if (!ValidatePlayerExe(dlg.FileName, out rejectReason))
+            {
+                MessageBox.Show(this, rejectReason, "MultiRoblox", MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return;
+            }
+
+            SavePlayerPath(dlg.FileName);
+            RefreshPlayerLink();
+            AppendLog("Saved Roblox player path: " + dlg.FileName);
+        }
     }
 
     private void OnTopMostChanged(object sender, EventArgs e)
@@ -584,13 +677,18 @@ internal sealed class ControllerForm : Form
     // installed. When freshLogin is true the new window starts logged out.
     private void LaunchOneInstance(bool freshLogin)
     {
-        string player = FindClassicPlayer();
+        string player = ResolvePlayerPath();
         if (player == null)
         {
-            LaunchStoreFallback();
+            BeginInvoke((MethodInvoker)delegate
+            {
+                AppendLog("Cannot launch: Roblox player not found.");
+                PromptForPlayerPath(true);
+            });
             return;
         }
 
+        string playerDir = Path.GetDirectoryName(player);
         // Roblox reads RobloxCookies.dat at startup. If we hide it before
         // launching, the new window comes up at the login screen while the
         // clients already running keep their sessions in memory. We keep the
@@ -626,8 +724,11 @@ internal sealed class ControllerForm : Form
 
             try
             {
-                ProcessStartInfo info = new ProcessStartInfo(player, "-app");
-                info.UseShellExecute = true;
+                ProcessStartInfo info = new ProcessStartInfo();
+                info.FileName = player;
+                info.Arguments = "-app";
+                info.WorkingDirectory = playerDir;
+                info.UseShellExecute = false;
                 Process.Start(info);
                 AppendLog(freshLogin
                     ? "Opening a new window at the login screen..."
@@ -635,8 +736,20 @@ internal sealed class ControllerForm : Form
             }
             catch (Exception ex)
             {
-                AppendLog("Classic launch failed: " + ex.Message);
-                LaunchStoreFallback();
+                AppendLog("Launch failed: " + ex.Message);
+                try
+                {
+                    ProcessStartInfo info = new ProcessStartInfo(player, "-app");
+                    info.WorkingDirectory = playerDir;
+                    info.UseShellExecute = true;
+                    Process.Start(info);
+                    AppendLog("Retried with shell launch.");
+                }
+                catch (Exception ex2)
+                {
+                    AppendLog("Could not start Roblox: " + ex2.Message);
+                    LaunchStoreFallback();
+                }
             }
 
             // Wait until the brand-new client shows a window (it has reached
@@ -718,38 +831,276 @@ internal sealed class ControllerForm : Form
         }
     }
 
-    private static string FindClassicPlayer()
-    {
-        string versions = Path.Combine(
-            Environment.GetFolderPath(
-                Environment.SpecialFolder.LocalApplicationData),
-            "Roblox\\Versions");
-        if (!Directory.Exists(versions))
-            return null;
+    // ----- Roblox player path (saved + auto-detect) --------------------
 
-        string best = null;
-        DateTime bestTime = DateTime.MinValue;
+    private const long MinPlayerBytes = 5L * 1024 * 1024;
+
+    private static string SettingsDir
+    {
+        get
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(
+                    Environment.SpecialFolder.LocalApplicationData),
+                "MultiRoblox");
+        }
+    }
+
+    private static string SettingsFile
+    {
+        get { return Path.Combine(SettingsDir, "player.txt"); }
+    }
+
+    private static string LoadSavedPlayerPath()
+    {
         try
         {
-            string[] found = Directory.GetFiles(
-                versions, "RobloxPlayerBeta.exe", SearchOption.AllDirectories);
-            foreach (string path in found)
-            {
-                if (path.IndexOf("WindowsApps",
-                        StringComparison.OrdinalIgnoreCase) >= 0)
-                    continue;
-                DateTime time = File.GetLastWriteTime(path);
-                if (time > bestTime)
-                {
-                    bestTime = time;
-                    best = path;
-                }
-            }
+            if (!File.Exists(SettingsFile))
+                return null;
+            string path = File.ReadAllText(SettingsFile).Trim();
+            string ignored;
+            if (ValidatePlayerExe(path, out ignored))
+                return path;
         }
         catch
         {
         }
+        return null;
+    }
+
+    private static void SavePlayerPath(string path)
+    {
+        try
+        {
+            Directory.CreateDirectory(SettingsDir);
+            File.WriteAllText(SettingsFile, path.Trim());
+        }
+        catch
+        {
+        }
+    }
+
+    private static bool ValidatePlayerExe(string path, out string reason)
+    {
+        reason = null;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            reason = "No file selected.";
+            return false;
+        }
+        if (!File.Exists(path))
+        {
+            reason = "File does not exist:\n" + path;
+            return false;
+        }
+        if (!path.EndsWith("RobloxPlayerBeta.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "Please choose RobloxPlayerBeta.exe (the Roblox player), not "
+                + "Roblox Studio or the installer.";
+            return false;
+        }
+        try
+        {
+            long len = new FileInfo(path).Length;
+            if (len < MinPlayerBytes)
+            {
+                reason = "That file looks too small to be a real Roblox player "
+                    + "(" + len + " bytes). Pick the full RobloxPlayerBeta.exe "
+                    + "inside a version-… folder under Roblox\\Versions.";
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            reason = ex.Message;
+            return false;
+        }
+        return true;
+    }
+
+    // Picks a saved path first, then scans common install locations.
+    private static string ResolvePlayerPath()
+    {
+        string saved = LoadSavedPlayerPath();
+        if (saved != null)
+            return saved;
+
+        string best = null;
+        long bestSize = 0;
+        foreach (string candidate in DiscoverPlayerCandidates())
+        {
+            string ignored;
+            if (!ValidatePlayerExe(candidate, out ignored))
+                continue;
+            try
+            {
+                long size = new FileInfo(candidate).Length;
+                if (size > bestSize)
+                {
+                    bestSize = size;
+                    best = candidate;
+                }
+            }
+            catch
+            {
+            }
+        }
         return best;
+    }
+
+    private static IEnumerable<string> DiscoverPlayerCandidates()
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // Paths from Roblox clients already running (most reliable).
+        foreach (Process proc in Process.GetProcessesByName("RobloxPlayerBeta"))
+        {
+            string path = SafePath(proc);
+            if (path != null && seen.Add(path))
+                yield return path;
+        }
+
+        string local = Environment.GetFolderPath(
+            Environment.SpecialFolder.LocalApplicationData);
+        string progFiles = Environment.GetFolderPath(
+            Environment.SpecialFolder.ProgramFiles);
+        string progFilesX86 = Environment.GetFolderPath(
+            Environment.SpecialFolder.ProgramFilesX86);
+
+        // Standard roblox.com installer + Bloxstrap / Fishstrap / Voidstrap mirrors.
+        string[] versionRoots = {
+            Path.Combine(local, "Roblox", "Versions"),
+            Path.Combine(local, "Bloxstrap", "Roblox", "Versions"),
+            Path.Combine(local, "Bloxstrap", "Versions"),
+            Path.Combine(local, "Fishstrap", "Roblox", "Versions"),
+            Path.Combine(local, "Fishstrap", "Versions"),
+            Path.Combine(local, "Voidstrap", "Roblox", "Versions"),
+            Path.Combine(local, "Voidstrap", "Versions"),
+            Path.Combine(progFiles, "Roblox", "Versions"),
+            Path.Combine(progFilesX86, "Roblox", "Versions"),
+        };
+
+        foreach (string root in versionRoots)
+        {
+            foreach (string path in FindPlayersUnder(root))
+            {
+                if (seen.Add(path))
+                    yield return path;
+            }
+        }
+
+        // Custom paths from bootstrapper JSON settings (if any).
+        foreach (string path in ReadPlayerPathsFromJson(
+            Path.Combine(local, "Bloxstrap", "Settings.json")))
+        {
+            if (seen.Add(path))
+                yield return path;
+        }
+        foreach (string path in ReadPlayerPathsFromJson(
+            Path.Combine(local, "Fishstrap", "Settings.json")))
+        {
+            if (seen.Add(path))
+                yield return path;
+        }
+        foreach (string path in ReadPlayerPathsFromJson(
+            Path.Combine(local, "Voidstrap", "Settings.json")))
+        {
+            if (seen.Add(path))
+                yield return path;
+        }
+
+        // Registry (legacy / some installs).
+        foreach (string path in ReadRegistryPlayerPaths())
+        {
+            if (seen.Add(path))
+                yield return path;
+        }
+    }
+
+    private static IEnumerable<string> FindPlayersUnder(string root)
+    {
+        if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
+            yield break;
+
+        string[] found;
+        try
+        {
+            found = Directory.GetFiles(
+                root, "RobloxPlayerBeta.exe", SearchOption.AllDirectories);
+        }
+        catch
+        {
+            yield break;
+        }
+
+        foreach (string path in found)
+        {
+            if (path.IndexOf("WindowsApps", StringComparison.OrdinalIgnoreCase) >= 0)
+                continue;
+            yield return path;
+        }
+    }
+
+    private static IEnumerable<string> ReadPlayerPathsFromJson(string jsonPath)
+    {
+        if (!File.Exists(jsonPath))
+            yield break;
+
+        string text;
+        try
+        {
+            text = File.ReadAllText(jsonPath);
+        }
+        catch
+        {
+            yield break;
+        }
+
+        // Pull any …RobloxPlayerBeta.exe path embedded in bootstrapper settings.
+        MatchCollection matches = Regex.Matches(
+            text,
+            @"[A-Za-z]:\\(?:[^""\\\r\n]+\\)*RobloxPlayerBeta\.exe",
+            RegexOptions.IgnoreCase);
+        foreach (Match m in matches)
+        {
+            string path = m.Value.Replace("\\\\", "\\");
+            if (File.Exists(path))
+                yield return path;
+        }
+    }
+
+    private static IEnumerable<string> ReadRegistryPlayerPaths()
+    {
+        var paths = new List<string>();
+        string[] keys = {
+            @"Software\Roblox Corporation\Environments\roblox-player",
+            @"Software\Roblox\RobloxStudio",
+        };
+
+        foreach (string subKey in keys)
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(subKey))
+                {
+                    if (key == null)
+                        continue;
+                    foreach (string name in key.GetValueNames())
+                    {
+                        object val = key.GetValue(name);
+                        string s = val as string;
+                        if (s != null && s.IndexOf("RobloxPlayerBeta.exe",
+                                StringComparison.OrdinalIgnoreCase) >= 0
+                            && File.Exists(s))
+                            paths.Add(s);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+        return paths;
     }
 
     private void OnStopClick(object sender, EventArgs e)
