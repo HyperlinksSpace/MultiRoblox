@@ -497,10 +497,12 @@ internal sealed class ControllerForm : Form
         }
 
         FileInfo info = new FileInfo(fresh);
-        if (!info.Exists || info.Length < 50 * 1024)
+        if (!LooksLikeWindowsExe(fresh))
         {
+            long bytes = info.Exists ? info.Length : 0;
             try { File.Delete(fresh); } catch { }
-            AppendLog("Update download looked wrong; keeping current version.");
+            AppendLog("Update download looked wrong (" + bytes
+                + " bytes); keeping current version.");
             return;
         }
 
@@ -526,6 +528,32 @@ internal sealed class ControllerForm : Form
             _versionLabel.Text = VersionText() + "  (v" + latest.Major + "."
                 + latest.Minor + "." + latest.Build + " on next start)";
         });
+    }
+
+    // True when the file looks like a Windows PE executable (not an HTML error
+    // page or truncated download). Release builds are ~45–160 KB depending on
+    // features — a fixed 50 KB cutoff was rejecting valid updates.
+    private static bool LooksLikeWindowsExe(string path)
+    {
+        try
+        {
+            FileInfo info = new FileInfo(path);
+            if (!info.Exists || info.Length < 8192)
+                return false;
+            using (FileStream fs = File.OpenRead(path))
+            {
+                if (fs.Length < 2)
+                    return false;
+                int b0 = fs.ReadByte();
+                int b1 = fs.ReadByte();
+                // "MZ" — DOS/PE header
+                return b0 == 0x4D && b1 == 0x5A;
+            }
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     // Roblox refuses to open another client while these two named objects
